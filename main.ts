@@ -481,7 +481,7 @@ function adler32(bytes) {
 
 const HASH_BITS = 15;
 const HASH_SIZE = 1 << HASH_BITS;
-const MAX_CHAIN = 512;
+const MAX_CHAIN = 64;
 const WINDOW = 32768;
 
 function runLengths(data) {
@@ -517,7 +517,12 @@ function optimalParse2(data, litCost, lenCost, distCost, run) {
     const ds = distSymbol(d);
     distCostByDist[d] = distCost[ds] + DIST_EXT[ds];
   }
-  const sublen = new Uint16Array(259);
+  // Breakpoints: the match-length segments at this position. Segment j covers
+  // lengths [bpCp[j], bpCp[j+1]-1] (last one to bestLen) at distance bpDist[j].
+  // Relaxing only segment starts, length 3, bestLen and the range-max lengths
+  // is exactly the set the old O(bestLen) scan relaxed, without the scan.
+  const bpCp = new Int32Array(256);
+  const bpDist = new Int32Array(256);
   const hashAt = (i) => (((data[i] << 10) ^ (data[i + 1] << 5) ^ data[i + 2]) * 0x9e3779b1) >>> (32 - HASH_BITS);
   for (let i = 0; i < n; i++) {
     const ci = cost[i];
@@ -532,9 +537,10 @@ function optimalParse2(data, litCost, lenCost, distCost, run) {
     if (i + 2 >= n) continue;
     const maxLen = Math.min(258, n - i);
     let bestLen = 0;
+    let bpCount = 0;
     if (i > 0 && data[i - 1] === data[i] && run[i] >= 3) {
       bestLen = Math.min(run[i], maxLen);
-      for (let k = 3; k <= bestLen; k++) sublen[k] = 1;
+      bpCp[0] = 1; bpDist[0] = 1; bpCount = 1;
     }
     if (bestLen < maxLen) {
       let cand = prev[i];
@@ -550,7 +556,7 @@ function optimalParse2(data, litCost, lenCost, distCost, run) {
         let len = 0;
         while (len < maxLen && data[cand + len] === data[i + len]) len++;
         if (len > bestLen) {
-          for (let k = bestLen + 1; k <= len; k++) sublen[k] = dist;
+          if (bpCount < 256) { bpCp[bpCount] = bestLen + 1; bpDist[bpCount] = dist; bpCount++; }
           bestLen = len;
           if (len >= maxLen) break;
         }
@@ -561,22 +567,46 @@ function optimalParse2(data, litCost, lenCost, distCost, run) {
       }
     }
     if (bestLen < 3) continue;
-    const relax = (len) => {
-      if (len < 3 || len > bestLen) return;
-      const d = sublen[len];
-      if (d === 0) return;
-      const c = ci + lenCostByLen[len] + distCostByDist[d];
-      const at = i + len;
+    // Inline relax: cost[i+len] = ci + lenCostByLen[len] + distCostByDist[d].
+    // Length 3 uses the distance of the segment containing 3 (the last
+    // segment starting at or before 3; the first improvement may be < 3 long).
+    let len = 3;
+    let d = bpDist[0];
+    for (let j = 1; j < bpCount && bpCp[j] <= 3; j++) d = bpDist[j];
+    let c = ci + lenCostByLen[len] + distCostByDist[d];
+    let at = i + len;
+    if (c < cost[at]) { cost[at] = c; choiceLen[at] = len; choiceDist[at] = d; }
+    // Every segment start >= 4 (a length where the recorded distance changes).
+    for (let j = 0; j < bpCount; j++) {
+      len = bpCp[j];
+      if (len < 4) continue;
+      d = bpDist[j];
+      c = ci + lenCostByLen[len] + distCostByDist[d];
+      at = i + len;
       if (c < cost[at]) { cost[at] = c; choiceLen[at] = len; choiceDist[at] = d; }
-    };
-    relax(3);
-    relax(bestLen);
-    for (let k = 4; k <= bestLen; k++) if (sublen[k] !== sublen[k - 1]) relax(k);
-    for (let r = 0; r < RANGE_MAX.length; r++) {
-      const rm = RANGE_MAX[r];
-      if (rm > bestLen) break;
-      if (rm >= 3) relax(rm);
     }
+    // Every range-max length <= bestLen, with its segment's distance.
+    let r = 0;
+    for (let j = 0; j < bpCount; j++) {
+      const segHi = j + 1 < bpCount ? bpCp[j + 1] - 1 : bestLen;
+      while (r < RANGE_MAX.length && RANGE_MAX[r] < bpCp[j]) r++;
+      while (r < RANGE_MAX.length && RANGE_MAX[r] <= segHi) {
+        len = RANGE_MAX[r];
+        if (len >= 3) {
+          d = bpDist[j];
+          c = ci + lenCostByLen[len] + distCostByDist[d];
+          at = i + len;
+          if (c < cost[at]) { cost[at] = c; choiceLen[at] = len; choiceDist[at] = d; }
+        }
+        r++;
+      }
+    }
+    // bestLen itself, at the last segment's distance.
+    len = bestLen;
+    d = bpDist[bpCount - 1];
+    c = ci + lenCostByLen[len] + distCostByDist[d];
+    at = i + len;
+    if (c < cost[at]) { cost[at] = c; choiceLen[at] = len; choiceDist[at] = d; }
   }
   const toks = [];
   let i = n;
@@ -853,7 +883,10 @@ function encodePng(rgba, width, height) {
   let best = null;
   for (const form of formsOf(rgba)) {
     const chunks = chunkBytes(form);
-    const choices = form.colourType === 3 ? [0, 'minsum', 'pairs'] : [0, 1, 2, 4, 'minsum', 'pairs'];
+    // Work-budgeted trials: fixed 0 plus the per-row adaptive 'pairs' (which
+    // already picks among all five filters per row). Fixed 1/2/4 and 'minsum'
+    // never won on the practice set; each trial costs a zlib-9 pass.
+    const choices = [0, 'pairs'];
     for (const choice of choices) {
       const data = filtered(form.samples, width, height, form.bpp, choice);
       const zlib = deflateSync(data, { level: 9, memLevel: 8 });
